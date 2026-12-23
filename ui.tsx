@@ -522,6 +522,8 @@ function App() {
             : "—",
           list.length,
           num(list, (r) => ["2", "3+"].includes(r.c)),
+          num(list, (r) => r.c === "2"),
+          num(list, (r) => r.c === "3+"),
           num(list, (r) => r.c === "4"),
           num(list, (r) => dt(r.d).weekday > 5),
           days.length - list.length,
@@ -546,7 +548,9 @@ function App() {
       "Plán h",
       "Skutočné h",
       "Smeny",
-      "Nočné",
+      "Nočné spolu",
+      "Smena 2",
+      "Smena 3+",
       "24 h",
       "Víkend",
       "Voľno",
@@ -1855,7 +1859,9 @@ function App() {
                       t,
                       t.kind === "cars"
                         ? "Chýba vozidlo"
-                        : "Nepridelený telefón",
+                        : t.kind === "driver"
+                          ? "Vodič bez smeny"
+                          : "Nepridelený telefón",
                     )}
                   </React.Fragment>
                 ))}
@@ -1872,6 +1878,63 @@ function App() {
                     <button onClick={() => go(4)}>Skontrolovať vodičov</button>
                   </div>
                 )}
+                <details open>
+                  <summary>Smeny podľa vodičov</summary>
+                  <p>
+                    Za vybrané obdobie. Nočné spolu zahŕňajú smeny 2 a 3+.
+                    Dvadsaťštvorky sú osobitne.
+                  </p>
+                  <div className="scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          {[
+                            "Vodič",
+                            "Smeny",
+                            "2",
+                            "3+",
+                            "Nočné spolu",
+                            "24 h",
+                            "Hodiny",
+                          ].map((header) => (
+                            <th key={header}>{header}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {stats
+                          .filter((t) => t.v.status === "Aktívny")
+                          .map(({ u, v }) => {
+                            const list = p.rows.filter((r) => r.u === u);
+                            const count = (c) =>
+                              list.filter((r) => r.c === c).length;
+                            return (
+                              <tr key={u}>
+                                <th>{v.name}</th>
+                                <td>
+                                  {list.length || (
+                                    <strong className="warn">Bez smeny</strong>
+                                  )}
+                                </td>
+                                <td>{count("2")}</td>
+                                <td>{count("3+")}</td>
+                                <td>{count("2") + count("3+")}</td>
+                                <td>{count("4")}</td>
+                                <td>
+                                  {round(
+                                    list.reduce(
+                                      (sum, r) => sum + r.end - r.start,
+                                      0,
+                                    ) / 60,
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
                 <details>
                   <summary>Skontrolovať smeny</summary>
                   {p.rows.map((r) => (

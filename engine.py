@@ -578,6 +578,12 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                         f"{d} · Čas {label} telefónu nie je platný pri zmene času.",
                         "phone",
                     )
+    whole_month = (
+        not only
+        and mode != "Doplniť"
+        and len(set(dates))
+        == (day(add(month + "-01", 32)[:7] + "-01") - day(month + "-01")).days
+    )
     limits = {}
     old = list(s["draft"].values())
     fixed = [r for r in old if r["d"] not in dates]
@@ -648,8 +654,16 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                 d=d,
             )
         plans = [prev] if prev and keep else planning_options(s, d, mode)
+        previous = {r["id"]: r for r in prev}
         for plan in plans:
             z = bit()
+            matches = (
+                whole_month
+                and len(plan) == len(prev)
+                and all(previous.get(r["id"], {}).get("c") == r["c"] for r in plan)
+            )
+            if matches:
+                m.add_hint(z, 1)
             choices.append(z)
             covered = defaultdict(list)
             for r in plan:
@@ -699,6 +713,12 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                     if r["start"] <= a and r["end"] >= b:
                         covered[p].append(y)
                 m.add(sum(ps.values()) <= 1)
+                if matches:
+                    prior = previous[r["id"]]
+                    for u, x in xs.items():
+                        m.add_hint(x, int(u == prior["u"]))
+                    for p, y in ps.items():
+                        m.add_hint(y, int(p == prior["p"]))
                 opts.append((z, r, xs, ps))
             for p in ["h", "v"]:
                 if cfg.get(p):
@@ -713,6 +733,9 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                     m.add(x + y <= 1)
     hours = []
     nights = defaultdict(list)
+    groups = defaultdict(list)
+    no_options = []
+    staffing = []
     weekends = []
     goals = []
     weekend_counts = []
@@ -790,6 +813,16 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         cur = [(r, x) for r, x in pairs if r["d"].startswith(month)]
         h = var(sum(minutes(s, r, month) * x for r, x in pairs))
         cnt = sum(x for _, x in cur)
+        if whole_month:
+            if cur:
+                available = len({r["d"] for r, _ in cur})
+                staffing.append((cnt, available))
+                flag = bit()
+                m.add(cnt >= 1).only_enforce_if(flag)
+                limits[flag.index] = (u, v["name"] + " · aspoň jedna smena za mesiac")
+                m.add_assumption(flag)
+            else:
+                no_options.append(u)
         for val, lo, hi, k in [(h, "minH", "maxH", 60), (cnt, "minN", "maxN", 1)]:
             if v.get(hi):
                 m.add(val <= int(float(v[hi]) * k))
@@ -824,11 +857,17 @@ def solve(s, dates, mode="Auto", only="", seed=1):
             hours.append(h)
         combined = [x for r, x in cur if r["c"] in ("2", "3+")]
         if combined:
-            nights["total"].append(var(sum(combined)))
+            combined_count = var(sum(combined))
+            nights["total"].append(combined_count)
         for code in ("2", "3+", "4"):
             eligible = [x for r, x in cur if r["c"] == code]
             if eligible:
-                nights[code].append(var(sum(eligible)))
+                count = var(sum(eligible))
+                nights[code].append(count)
+                if whole_month and code in ("2", "3+"):
+                    groups[code, weekend_only(v)].append((u, count))
+                    if code == "2":
+                        groups["total", weekend_only(v)].append((u, combined_count))
         if (fair(v) or weekend_only(v)) and any(wd(r["d"]) >= 5 for r, x in cur):
             weekends.append(var(sum(x for r, x in cur if wd(r["d"]) >= 5)))
             if weekend_only(v):
@@ -846,6 +885,21 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         m.add_min_equality(b, xs)
         return a - b
 
+    # Enforce rotation before the first feasible solution can be returned.
+    # Only compare drivers who can take this shift and have similar availability.
+    for (code, weekend), members in groups.items():
+        if len(members) < 2:
+            continue
+        low = m.new_int_var(0, 31, "")
+        flag = bit()
+        for u, count in members:
+            m.add_linear_constraint(count - low, 0, 1).only_enforce_if(flag)
+        label = "2 a 3+ spolu" if code == "total" else code
+        limits[flag.index] = (
+            members[0][0],
+            f"rovnomerné rozdelenie nočných smien {label} (rozdiel najviac jedna)",
+        )
+        m.add_assumption(flag)
     weekend_priority = (
         spread(weekend_counts) - 4 * sum(weekend_counts) if weekend_counts else 0
     )
@@ -855,6 +909,7 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         + spread(nights["3+"])
         + 2 * spread(nights["4"])
     )
+    hour_gap = spread(hours)
     solver = cp.CpSolver()
     configure_solver(solver)
     solver.parameters.random_seed = seed
@@ -865,7 +920,7 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         [
             (sum(vac) * 100 + sum(missing), 4),
             (weekend_priority, 1),
-            (spread(hours) + 360 * night_balance, 4),
+            (hour_gap + 360 * night_balance, 4),
             (sum(goals), 1),
             (night_balance * 10 + spread(weekends), 1),
             (sum(changes) - 500 * sum(pref), 1),
@@ -878,14 +933,39 @@ def solve(s, dates, mode="Auto", only="", seed=1):
             seconds = (18, 6, 16, 3, 4, 4)[phase]
             solver.parameters.linearization_level = 0 if phase == 0 else 2
         solver.parameters.max_time_in_seconds = seconds
-        status = solver.solve(m)
+        if whole_month and phase == 0:
+            exact = m.clone()
+            exact.add(sum(vac) + sum(missing) == 0)
+            for count, available in staffing:
+                exact.add(count >= min(6, (available + 1) // 2))
+            exact.add(hour_gap <= 72 * 60)
+            solver.parameters.linearization_level = 1
+            solver.parameters.max_time_in_seconds = 10 if cloud else 2
+            status = solver.solve(exact)
+            if status in (cp.FEASIBLE, cp.OPTIMAL):
+                # Retain this feasible workload floor even if a later phase times out.
+                for count, available in staffing:
+                    m.add(count >= min(6, (available + 1) // 2))
+                m.add(hour_gap <= 72 * 60)
+            else:
+                exact = m.clone()
+                exact.add(sum(vac) + sum(missing) == 0)
+                solver.parameters.max_time_in_seconds = 6 if cloud else 1
+                solver.parameters.linearization_level = 1
+                status = solver.solve(exact)
+            if status not in (cp.FEASIBLE, cp.OPTIMAL):
+                solver.parameters.max_time_in_seconds = seconds
+                status = solver.solve(m)
+        else:
+            status = solver.solve(m)
         if cloud and phase == 0 and status == cp.UNKNOWN:
+            m.clear_hints()
             solver.parameters.linearization_level = 1
             solver.parameters.max_time_in_seconds = 20
             status = solver.solve(m)
         if status not in [cp.OPTIMAL, cp.FEASIBLE]:
             break
-        if cloud or weekend_counts:
+        if cloud or weekend_counts or whole_month:
             m.clear_hints()
             for index, value in enumerate(solver.response_proto.solution):
                 m.add_hint(m.get_int_var_from_proto_index(index), value)
@@ -907,6 +987,7 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                 "retry",
             )
         if status == cp.INFEASIBLE and limits:
+            m.clear_hints()
             m.clear_objective()
             solver.parameters.max_time_in_seconds = 8 if cloud else 4
             solver.parameters.num_search_workers = 1
@@ -945,6 +1026,12 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         raise ScheduleIssue(str(ex), "month", d=dates[0])
     issues = {}
     suggestions = {}
+    for u in no_options:
+        suggestions["skip" + u] = dict(
+            kind="driver",
+            id=u,
+            message=f"{D[u]['name']} nemá v tomto mesiaci žiadnu dostupnú pozíciu. Skontrolujte voľno, oprávnenia a zámky.",
+        )
     if s["cars"]:
         unassigned = [r for r in result if r["u"] and not r.get("car")]
         if unassigned:
