@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 from functools import lru_cache
-import time, uuid
+import os, time, uuid
 
 Z = ZoneInfo("Europe/Bratislava")
 
@@ -421,6 +421,21 @@ def planning_options(s, d, mode):
     return options
 
 
+def small_server():
+    return bool(os.environ.get("RENDER_EXTERNAL_URL"))
+
+
+def configure_solver(solver):
+    if not small_server():
+        solver.parameters.num_search_workers = 4
+        return
+    params = solver.parameters
+    params.num_search_workers = 1
+    params.cp_model_probing_level = 0
+    params.symmetry_level = 0
+    params.max_presolve_iterations = 1
+
+
 def assign_cars(s, rows, fixed=(), keep_existing=False):
     """Match vehicles across midnight. A manual selection takes precedence."""
     if not s["cars"]:
@@ -496,9 +511,14 @@ def assign_cars(s, rows, fixed=(), keep_existing=False):
         m.add(sum(lst) <= 1)
     m.maximize(sum(rewards))
     solver = cp.CpSolver()
-    solver.parameters.max_time_in_seconds = 3
-    solver.parameters.num_search_workers = 4
+    solver.parameters.max_time_in_seconds = 10 if small_server() else 3
+    configure_solver(solver)
     status = solver.solve(m)
+    if status == cp.UNKNOWN:
+        raise ScheduleIssue(
+            "Server nestihol dokončiť pridelenie áut. Pôvodný rozpis zostal nezmenený. Skúste výpočet znova.",
+            "retry",
+        )
     need(
         status in (cp.OPTIMAL, cp.FEASIBLE),
         "Vozidlo je už pridelené inej smene. Skontrolujte ručne pridelené a uzamknuté autá.",
@@ -573,6 +593,8 @@ def solve(s, dates, mode="Auto", only="", seed=1):
             )
     try:
         validate(s, kept, [month])
+    except ScheduleIssue:
+        raise
     except ValueError as ex:
         for u, v in D.items():
             if str(ex).startswith(v["name"] + " ") or str(ex).endswith(
@@ -798,24 +820,38 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         return a - b
 
     solver = cp.CpSolver()
-    solver.parameters.num_search_workers = 4
+    configure_solver(solver)
     solver.parameters.random_seed = seed
     result = None
     stages = []
-    for obj, seconds in [
-        (sum(vac) * 100 + sum(missing), 4),
-        (spread(hours), 3),
-        (sum(goals), 1),
-        (spread(nights) + spread(weekends) + spread(weekend_counts), 1),
-        (sum(changes) - 500 * sum(pref), 1),
-    ]:
+    cloud = small_server()
+    for phase, (obj, seconds) in enumerate(
+        [
+            (sum(vac) * 100 + sum(missing), 4),
+            (spread(hours), 3),
+            (sum(goals), 1),
+            (spread(nights) + spread(weekends) + spread(weekend_counts), 1),
+            (sum(changes) - 500 * sum(pref), 1),
+        ]
+    ):
         if isinstance(obj, int):
             continue
         m.minimize(obj)
+        if cloud:
+            seconds = (18, 13, 3, 4, 4)[phase]
+            solver.parameters.linearization_level = 0 if phase == 0 else 2
         solver.parameters.max_time_in_seconds = seconds
         status = solver.solve(m)
+        if cloud and phase == 0 and status == cp.UNKNOWN:
+            solver.parameters.linearization_level = 1
+            solver.parameters.max_time_in_seconds = 20
+            status = solver.solve(m)
         if status not in [cp.OPTIMAL, cp.FEASIBLE]:
             break
+        if cloud:
+            m.clear_hints()
+            for index, value in enumerate(solver.response_proto.solution):
+                m.add_hint(m.get_int_var_from_proto_index(index), value)
         stages.append("optimum" if status == cp.OPTIMAL else "prípustné")
         m.add(obj <= round(solver.objective_value))
         result = [
@@ -830,11 +866,12 @@ def solve(s, dates, mode="Auto", only="", seed=1):
     if not result:
         if status == cp.UNKNOWN:
             raise ScheduleIssue(
-                "Výpočet nestihol nájsť prípustný rozpis v časovom limite. Vyberte kratšie obdobie.",
-                "range",
+                "Server nestihol dokončiť výpočet. Pôvodný rozpis zostal nezmenený. Skúste výpočet znova s rovnakými nastaveniami.",
+                "retry",
             )
         if status == cp.INFEASIBLE and limits:
             m.clear_objective()
+            solver.parameters.max_time_in_seconds = 8 if cloud else 4
             solver.parameters.num_search_workers = 1
             if solver.solve(m) == cp.INFEASIBLE:
                 core = [
@@ -860,6 +897,8 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         validate(s, fixed + result, [month])
         if not only:
             check_cycles(s, result, dates)
+    except ScheduleIssue:
+        raise
     except ValueError as ex:
         for u, v in D.items():
             if str(ex).startswith(v["name"] + " ") or str(ex).endswith(

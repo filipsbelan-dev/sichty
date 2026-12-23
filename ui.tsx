@@ -1335,6 +1335,10 @@ function App() {
   }
   function fix(t) {
     if (t.d) D(t.d);
+    if (t.kind === "retry") {
+      document.getElementById("generatePlan")?.click();
+      return;
+    }
     if (t.kind === "range") {
       report(null);
       document.getElementById("genFrom")?.focus();
@@ -1406,6 +1410,7 @@ function App() {
               period: "Upraviť stav mesiaca",
               slot: "Otvoriť smenu",
               day: "Otvoriť denný rozpis",
+              retry: "Skúsiť znova",
               range: "Upraviť obdobie",
               driver: "Upraviť profil · " + name(t.id),
               month: "Otvoriť mesačný rozpis",
@@ -1826,7 +1831,11 @@ function App() {
                   ? "Vybraného vodiča doplníme do voľných pozícií existujúceho rozpisu."
                   : "Vytvorí sa návrh na kontrolu. Publikované smeny sa nezmenia."}
               </p>
-              <button className="gold" disabled={!cfg.confirmed}>
+              <button
+                id="generatePlan"
+                className="gold"
+                disabled={!cfg.confirmed}
+              >
                 <Shuffle />
                 {plans.length ? "Vytvoriť ďalší návrh" : "Vytvoriť návrh"}
               </button>
@@ -2343,7 +2352,9 @@ function App() {
         <div className="overlay">
           <div className="panel row">
             <RefreshCw className="spin" />
-            {busy === "Generovať" ? "Pripravujem návrh rozpisu…" : "Spracúvam…"}
+            {busy === "Generovať"
+              ? "Pripravujem návrh rozpisu. Výpočet celého mesiaca môže trvať približne minútu…"
+              : "Spracúvam…"}
           </div>
         </div>
       )}
