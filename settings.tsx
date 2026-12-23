@@ -492,7 +492,7 @@ function Phones({ cfg, save }) {
             {k === "h" && (
               <Switch
                 label="Automaticky odovzdať hlavný telefón nočnému vodičovi"
-                help="Po skončení dennej smeny preberie telefón vodič smeny 2. Potrebuje oprávnenie na hlavný telefón."
+                help="Po skončení dennej smeny preberie telefón vodič smeny 2. Každý vodič smeny 2 ho môže prevziať aj bez denného oprávnenia."
                 checked={v.handover}
                 change={(handover) => set({ ...v, handover })}
               />
@@ -809,6 +809,11 @@ export function SettingsView({
         <div className="sheet">
           <h3>Voľno po smene</h3>
           <p>
+            Najviac tri pracovné dni za sebou. Po smene 3 nemôže nasledujúci deň
+            prísť 3, 3+ ani 4. Pred týmito dlhými smenami musí byť
+            predchádzajúca smena kratšia.
+          </p>
+          <p>
             Po smenách 2, 3+ a 4 sú povinné aspoň dva dni voľna. Po pondelkovej
             nočnej môže vodič opäť nastúpiť najskôr vo štvrtok.
           </p>
@@ -894,6 +899,7 @@ export function HistoryDetails({ delta, s }) {
     deny: "Zakázané smeny",
     prefer: "Preferované smeny",
     long: "24-hodinová smena",
+    longDays: "Dni pre 24-hodinovú smenu",
     h: "Hlavný telefón",
     v: "Vedľajší telefón",
     fair: "Vyrovnávanie hodín",
@@ -949,6 +955,7 @@ export function HistoryDetails({ delta, s }) {
     if (k === "times")
       return x.map((t, i) => short[i] + " " + t.replace("-", " – ")).join(", ");
     if (k === "days") return dayName(x);
+    if (k === "longDays") return dayName(x);
     if (k === "p") return x === "h" ? "Hlavný telefón" : "Vedľajší telefón";
     if (k === "codes")
       return x
@@ -1007,6 +1014,9 @@ export function regime(v) {
     !weekendOnly(v) && v.everyWeekend ? "Povinný víkend" : "",
     v.flexThree ? "Min. 3 smeny týždenne" : "",
     v.sundayDayOnly ? "Nedeľa iba cez deň" : "",
+    v.long && v.longDays && v.longDays !== "1234567"
+      ? "24 h · " + dayName(v.longDays)
+      : "",
     pattern + (pattern && v.soft ? " · prednostne" : ""),
     v.weekly ? "Podľa dostupnosti" : "",
   ]
@@ -1110,6 +1120,17 @@ export function DriverProfile({ initial, types, save, today, cars }) {
     if (!v.name.trim()) return fail(0, "Doplňte meno vodiča.");
     if (!v.days || (v.kind === "Víkendový" && !/[67]/.test(v.days)))
       return fail(1, "Vyberte aspoň jeden pracovný deň.");
+    if (
+      status("4") !== "no" &&
+      v.longDays !== undefined &&
+      ![...v.longDays].some(
+        (n) => v.days.includes(n) && !(v.sundayDayOnly && n === "7"),
+      )
+    )
+      return fail(
+        2,
+        "Vyberte pracovný deň pre 24-hodinovú smenu alebo ju zakážte.",
+      );
     if (v.everyWeekend && (!v.days.includes("6") || !v.days.includes("7")))
       return fail(1, "Pre povinný víkend vyberte sobotu aj nedeľu.");
     if (active && (!v.anchor || !v.pattern.includes("1")))
@@ -1253,8 +1274,8 @@ export function DriverProfile({ initial, types, save, today, cars }) {
           )}
           {weekendOnly(v) && (
             <p>
-              Hodiny sa evidujú samostatne. Vodič sa neporovnáva s
-              celotýždňovými vodičmi.
+              Pri plánovaní víkendov má vodič prednosť. Hodiny sa evidujú
+              samostatne. Vodič sa neporovnáva s celotýždňovými vodičmi.
             </p>
           )}
           <label>
@@ -1387,10 +1408,26 @@ export function DriverProfile({ initial, types, save, today, cars }) {
               </div>
             );
           })}
+          {status("4") !== "no" && (
+            <div className="panel">
+              <b>Kedy môže jazdiť 24-hodinovú smenu?</b>
+              <p>
+                Výber platí iba pre smenu 4. Na ostatné smeny sa vzťahujú bežné
+                pracovné dni.
+              </p>
+              <Days
+                value={v.longDays ?? "1234567"}
+                onChange={(x) => field("longDays", x)}
+              />
+              <small>
+                Prednosť majú pracovné dni a obmedzenie nedeľnej nočnej.
+              </small>
+            </div>
+          )}
           {toggle(
             "h",
             "Hlavný telefón",
-            "Pri automatickom odovzdávaní ho potrebuje aj nočný vodič smeny 2.",
+            "Platí pre denné pridelenie. Pri odovzdaní ho môže prevziať každý vodič smeny 2.",
           )}
           {toggle("v", "Vedľajší telefón")}
         </>
@@ -1415,7 +1452,12 @@ export function DriverProfile({ initial, types, save, today, cars }) {
             {input("minN", "Najmenej smien", "number")}
             {input("maxN", "Najviac smien", "number")}
           </div>
-          {input("streak", "Najviac pracovných dní za sebou", "number")}
+          {select("streak", "Najviac pracovných dní za sebou", [
+            ["", "3 dni · bežný limit"],
+            ["1", "1 deň"],
+            ["2", "2 dni"],
+            ["3", "3 dni"],
+          ])}
         </>
       )}
       {tab === 4 && (

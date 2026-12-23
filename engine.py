@@ -211,6 +211,8 @@ def why(s, r, u):
         return "Neaktívny"
     if str(wd(d) + 1) not in v["days"] or v["kind"] == "Víkendový" and wd(d) < 5:
         return "Nepovolený deň"
+    if c == "4" and str(wd(d) + 1) not in v.get("longDays", "1234567"):
+        return "V tento deň nemá povolenú 24-hodinovú smenu"
     if wd(d) == 6 and v.get("sundayDayOnly") and (c in ("2", "4") or r["b"] <= r["a"]):
         return "V nedeľu iba denná smena bez prechodu do pondelka"
     if v.get("everyWeekend") or (v.get("pattern") == "1100" and not v.get("soft")):
@@ -225,11 +227,9 @@ def why(s, r, u):
         or (c == "4" and not v.get("long"))
     ):
         return "Nepovolená smena"
-    if (p and (not v.get(p) or not s["types"][c].get("phone"))) or (
-        c == "2"
-        and (
-            p == "h" or (s["settings"]["main"].get("handover", True) and not v.get("h"))
-        )
+    # The night handover is automatic, independent of daytime phone privileges.
+    if p and (
+        not v.get(p) or not s["types"][c].get("phone") or (c == "2" and p == "h")
     ):
         return "Telefón bez oprávnenia"
     if any(x["u"] == u and x["d"] <= d <= x["to"] for x in s["leave"].values()):
@@ -259,9 +259,13 @@ def clash(a, b):
         or add(a["d"], max(a["rest"], 2 if a["c"] in ["2", "4", "3+"] else 0)) >= b["d"]
     ):
         return "Povinný odpočinok alebo prekrytie"
-    if wd(a["d"]) in (4, 5) and add(a["d"], 1) == b["d"]:
-        if a["c"] == b["c"] == "3" or a["end"] - a["start"] >= b["end"] - b["start"]:
-            return "Pri dvoch víkendových smenách musí byť prvá kratšia než druhá. Dve smeny 3 za sebou nie sú povolené."
+    if add(a["d"], 1) == b["d"]:
+        if a["c"] == "3" and b["c"] in ("3", "3+", "4"):
+            return "Pri dvoch smenách po sebe nesmie po smene 3 nasledovať smena 3, 3+ ani 4."
+        if (wd(a["d"]) in (4, 5) or b["c"] in ("3", "3+", "4")) and a["end"] - a[
+            "start"
+        ] >= b["end"] - b["start"]:
+            return "Pri dvoch víkendových smenách alebo pred smenou 3, 3+ či 4 musí byť prvá smena kratšia."
     return ""
 
 
@@ -269,6 +273,10 @@ def weekend_only(v):
     return (
         v["kind"] == "Víkendový" or bool(v.get("days")) and set(v["days"]) <= set("67")
     )
+
+
+def streak_limit(v):
+    return min(3, int(v.get("streak") or 3) or 3)
 
 
 def fair(v):
@@ -347,8 +355,11 @@ def validate(s, rows, months):
             need(not err, v["name"] + " " + b["d"] + " · " + err)
             run = run + 1 if add(a["d"], 1) == b["d"] else 1
             need(
-                run <= int(v.get("streak") or 99999),
-                v["name"] + " · prekročený počet dní za sebou " + b["d"],
+                run <= streak_limit(v)
+                or not any(
+                    add(b["d"], -i)[:7] in months for i in range(streak_limit(v) + 1)
+                ),
+                f"{v['name']} · najviac {streak_limit(v)} pracovné dni za sebou. Skontrolujte {b['d']}.",
             )
         for m in months:
             need(
@@ -701,7 +712,7 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                 if r["start"] < t["end"] and t["start"] < r["end"]:
                     m.add(x + y <= 1)
     hours = []
-    nights = []
+    nights = defaultdict(list)
     weekends = []
     goals = []
     weekend_counts = []
@@ -768,14 +779,13 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                     if d[:7] != month and t["d"][:7] != month:
                         continue
                     m.add(y + sum(x for r, x in l if clash(r, t)) <= 1)
-            if v.get("streak"):
+            limit = streak_limit(v)
+            if all(add(d, n) in days for n in range(limit + 1)) and any(
+                add(d, n)[:7] == month for n in range(limit + 1)
+            ):
                 m.add(
-                    sum(
-                        x
-                        for n in range(int(v["streak"]) + 1)
-                        for _, x in days.get(add(d, n), [])
-                    )
-                    <= int(v["streak"])
+                    sum(x for n in range(limit + 1) for _, x in days.get(add(d, n), []))
+                    <= limit
                 )
         cur = [(r, x) for r, x in pairs if r["d"].startswith(month)]
         h = var(sum(minutes(s, r, month) * x for r, x in pairs))
@@ -789,6 +799,17 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                 == day(add(month + "-01", 32)[:7] + "-01").replace(day=1).toordinal()
                 - day(month + "-01").toordinal()
             ):
+                if lo == "minN":
+                    n = len(set(dates))
+                    upper = min(
+                        n - n // (streak_limit(v) + 1), len({r["d"] for r, _ in cur})
+                    )
+                    if int(v[lo]) > upper:
+                        raise ScheduleIssue(
+                            f"{v['name']} · požadované minimum {v[lo]} smien presahuje dostupný počet dní. Pri nastavenom odpočinku a dostupnosti je možné najviac {upper}.",
+                            "driver",
+                            id=u,
+                        )
                 flag = bit()
                 m.add(val >= int(float(v[lo]) * k)).only_enforce_if(flag)
                 limits[flag.index] = (
@@ -801,7 +822,13 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                 m.add_assumption(flag)
         if fair(v):
             hours.append(h)
-            nights.append(var(sum(x for r, x in cur if r["c"] in ["2", "3+", "4"])))
+        combined = [x for r, x in cur if r["c"] in ("2", "3+")]
+        if combined:
+            nights["total"].append(var(sum(combined)))
+        for code in ("2", "3+", "4"):
+            eligible = [x for r, x in cur if r["c"] == code]
+            if eligible:
+                nights[code].append(var(sum(eligible)))
         if (fair(v) or weekend_only(v)) and any(wd(r["d"]) >= 5 for r, x in cur):
             weekends.append(var(sum(x for r, x in cur if wd(r["d"]) >= 5)))
             if weekend_only(v):
@@ -819,6 +846,15 @@ def solve(s, dates, mode="Auto", only="", seed=1):
         m.add_min_equality(b, xs)
         return a - b
 
+    weekend_priority = (
+        spread(weekend_counts) - 4 * sum(weekend_counts) if weekend_counts else 0
+    )
+    night_balance = (
+        3 * spread(nights["total"])
+        + 2 * spread(nights["2"])
+        + spread(nights["3+"])
+        + 2 * spread(nights["4"])
+    )
     solver = cp.CpSolver()
     configure_solver(solver)
     solver.parameters.random_seed = seed
@@ -828,9 +864,10 @@ def solve(s, dates, mode="Auto", only="", seed=1):
     for phase, (obj, seconds) in enumerate(
         [
             (sum(vac) * 100 + sum(missing), 4),
-            (spread(hours), 3),
+            (weekend_priority, 1),
+            (spread(hours) + 360 * night_balance, 4),
             (sum(goals), 1),
-            (spread(nights) + spread(weekends) + spread(weekend_counts), 1),
+            (night_balance * 10 + spread(weekends), 1),
             (sum(changes) - 500 * sum(pref), 1),
         ]
     ):
@@ -838,7 +875,7 @@ def solve(s, dates, mode="Auto", only="", seed=1):
             continue
         m.minimize(obj)
         if cloud:
-            seconds = (18, 13, 3, 4, 4)[phase]
+            seconds = (18, 6, 16, 3, 4, 4)[phase]
             solver.parameters.linearization_level = 0 if phase == 0 else 2
         solver.parameters.max_time_in_seconds = seconds
         status = solver.solve(m)
@@ -848,7 +885,7 @@ def solve(s, dates, mode="Auto", only="", seed=1):
             status = solver.solve(m)
         if status not in [cp.OPTIMAL, cp.FEASIBLE]:
             break
-        if cloud:
+        if cloud or weekend_counts:
             m.clear_hints()
             for index, value in enumerate(solver.response_proto.solution):
                 m.add_hint(m.get_int_var_from_proto_index(index), value)
@@ -973,7 +1010,14 @@ def solve(s, dates, mode="Auto", only="", seed=1):
                     v.get("maxN") or 99
                 ):
                     reason = "Dosiahnutý počet smien"
-                elif v.get("streak"):
+                elif any(
+                    sum(
+                        add(r["d"], j) in {a["d"] for a in assigned}
+                        for j in range(i, i + streak_limit(v) + 1)
+                    )
+                    >= streak_limit(v)
+                    for i in range(-streak_limit(v), 1)
+                ):
                     reason = "Skontrolujte počet dní za sebou"
             counts[reason or "Bez pridelenia v tomto návrhu"] += 1
         issues[r["id"]] = ", ".join(k + " (" + str(n) + ")" for k, n in counts.items())

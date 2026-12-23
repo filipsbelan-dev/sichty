@@ -752,6 +752,28 @@ def update(s, x, user):
                     )
                 elif i in s["drivers"] and s["drivers"][i].get("sundayDayOnly"):
                     v["sundayDayOnly"] = True
+                if "longDays" not in v and "longDays" in s["drivers"].get(i, {}):
+                    v["longDays"] = s["drivers"][i]["longDays"]
+                if "longDays" in v:
+                    days = v["longDays"]
+                    need(
+                        isinstance(days, str)
+                        and set(days) <= set("1234567")
+                        and (
+                            not v.get("long")
+                            or any(
+                                d in v["days"]
+                                and not (d == "7" and v.get("sundayDayOnly"))
+                                for d in days
+                            )
+                        ),
+                        "Vyberte povolený deň pre 24-hodinovú smenu.",
+                    )
+                if v.get("streak"):
+                    need(
+                        int(v["streak"]) <= 3,
+                        "Vodič môže pracovať najviac tri dni za sebou.",
+                    )
                 if v.get("everyWeekend"):
                     need(
                         "6" in v["days"] and "7" in v["days"],
