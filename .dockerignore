@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!package*.json
+!requirements.txt
+!ui.tsx
+!ui.css
+!server.py
+!engine.py
+!static
+!static/**
+!migrations
+!migrations/**
+
+!settings.tsx
+!settings.css
